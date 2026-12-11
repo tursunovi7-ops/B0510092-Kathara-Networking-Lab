@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+ip link set eth0 up
+ip -4 addr flush dev eth0
+mkdir -p /run/wpa_supplicant
+test -s /shared/radius-cnsa2-ca.crt || { echo 'CNSA2 CA certificate missing'; exit 1; }
+cp /shared/cnsa2-openssl.cnf /etc/cnsa2-openssl.cnf
+cp /shared/wpa_supplicant-wired.conf /etc/wpa_supplicant-cnsa2.conf
+sed -i 's|/shared/radius-ca.crt|/shared/radius-cnsa2-ca.crt|' /etc/wpa_supplicant-cnsa2.conf
+chmod 600 /etc/wpa_supplicant-cnsa2.conf
+OPENSSL_CONF=/etc/cnsa2-openssl.cnf wpa_supplicant -B -D wired -i eth0 \
+    -c /etc/wpa_supplicant-cnsa2.conf -f /tmp/wpa-cnsa2.log -dd
+nohup /bin/bash /shared/nac-client-dhcp.sh > /tmp/nac-client-dhcp.log 2>&1 &

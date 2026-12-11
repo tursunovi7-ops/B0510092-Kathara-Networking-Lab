@@ -1,0 +1,18 @@
+# Private keys and secret material
+*.key
+*.p12
+*.pfx
+*.jks
+*.pem.key
+# Local WireGuard peer configuration
+shared/wireguard-client.conf
+# Local credentials and environment files
+.env
+.env.*
+!.env.example
+# Runtime output
+*.log
+*.pid
+__pycache__/
+.DS_Store
+Thumbs.db

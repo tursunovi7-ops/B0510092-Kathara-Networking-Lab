@@ -1,0 +1,72 @@
+#!/bin/bash
+set -euo pipefail
+ip link set lo up
+ip link set eth0 up
+ip addr replace 10.34.50.2/24 dev eth0
+
+CONF=/etc/freeradius/3.0
+PERSIST=/shared/radius-sql
+PQ=/shared/cnsa2
+CERTS=$CONF/certs/cnsa2
+test -f "$CONF/clients.conf" || { echo 'FreeRADIUS configuration missing'; exit 1; }
+test -f "$PERSIST/sql" || { echo 'Persistent SQL configuration missing'; exit 1; }
+
+if ! grep -q 'client kathara_ovs_nac {' "$CONF/clients.conf"; then
+cat >> "$CONF/clients.conf" <<'EOF'
+
+client kathara_ovs_nac {
+    ipaddr = 10.34.50.1
+    secret = CHANGE_ME_BEFORE_RUNNING
+    shortname = kathara-nac
+}
+EOF
+fi
+
+cp "$PERSIST/sql" "$CONF/mods-available/sql"
+chown root:freerad "$CONF/mods-available/sql"
+chmod 640 "$CONF/mods-available/sql"
+ln -sfn ../mods-available/sql "$CONF/mods-enabled/sql"
+for site in default inner-tunnel; do
+    sed -i -E 's/^([[:space:]]*)files[[:space:]]*$/\1# files/; s/^([[:space:]]*)-sql[[:space:]]*$/\1sql/' "$CONF/sites-enabled/$site"
+done
+sed -i '/^nacstudent Cleartext-Password/d' "$CONF/mods-config/files/authorize"
+
+openssl list -tls-groups | grep -q MLKEM1024
+openssl list -signature-algorithms | grep -q ML-DSA-87
+mkdir -p "$PQ" "$CERTS"
+if [ ! -s "$PQ/ca.crt" ] || [ ! -s "$PQ/server.crt" ] || [ ! -s "$PQ/server.key" ]; then
+    cd "$PQ"
+    openssl genpkey -algorithm ML-DSA-87 -out ca.key
+    openssl req -new -x509 -key ca.key -out ca.crt -days 365 \
+        -subj '/CN=Kathara CNSA2 CA' \
+        -addext 'basicConstraints=critical,CA:TRUE' \
+        -addext 'keyUsage=critical,keyCertSign,cRLSign'
+    openssl genpkey -algorithm ML-DSA-87 -out server.key
+    openssl req -new -key server.key -out server.csr -subj '/CN=radius.kathara.lab'
+    cat > server.ext <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:radius.kathara.lab,IP:10.34.50.2
+EOF
+    openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+        -out server.crt -days 365 -extfile server.ext
+fi
+openssl verify -CAfile "$PQ/ca.crt" "$PQ/server.crt"
+cp "$PQ/ca.crt" "$PQ/server.crt" "$PQ/server.key" "$CERTS/"
+chown root:freerad "$CERTS/server.key"
+chmod 640 "$CERTS/server.key"
+chmod 600 "$PQ/ca.key" "$PQ/server.key"
+chmod 644 "$CERTS/ca.crt" "$CERTS/server.crt"
+cp "$PQ/ca.crt" /shared/radius-cnsa2-ca.crt
+
+cp /shared/cnsa2-openssl.cnf /etc/freeradius/cnsa2-openssl.cnf
+EAP=$CONF/mods-available/eap
+if [ ! -f "$EAP.backup" ]; then cp -a "$EAP" "$EAP.backup"; fi
+cp -a "$EAP.backup" "$EAP"
+sed -i '0,/^[[:space:]]*default_eap_type = md5$/s//\tdefault_eap_type = ttls/' "$EAP"
+sed -i 's|private_key_file = /etc/ssl/private/ssl-cert-snakeoil.key|private_key_file = ${certdir}/cnsa2/server.key|; s|certificate_file = /etc/ssl/certs/ssl-cert-snakeoil.pem|certificate_file = ${certdir}/cnsa2/server.crt|; s|ca_file = /etc/ssl/certs/ca-certificates.crt|ca_file = ${certdir}/cnsa2/ca.crt|' "$EAP"
+sed -i -E 's/tls_min_version = "1\.2"/tls_min_version = "1.3"/; s/tls_max_version = "1\.2"/tls_max_version = "1.3"/; s/^([[:space:]]*)#[[:space:]]*fragment_size = 1024$/\1fragment_size = 1024/' "$EAP"
+sed -i '/^[[:space:]]*ttls[[:space:]]*{/,/^[[:space:]]*}/s/use_tunneled_reply = no/use_tunneled_reply = yes/' "$EAP"
+OPENSSL_CONF=/etc/freeradius/cnsa2-openssl.cnf freeradius -XC
+OPENSSL_CONF=/etc/freeradius/cnsa2-openssl.cnf freeradius -f > /tmp/radius-cnsa2-debug.log 2>&1 &
